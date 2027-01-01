@@ -189,7 +189,11 @@ jobs:
         old = '{ [ "${XNU_NATIVE_VIRTIO_BLOCK:-0}" != 1 ] && [ "${XNU_SOURCE_STORAGE:-0}" != 1 ]; }'
         new = '{ [ "${XNU_NATIVE_VIRTIO_BLOCK:-0}" != 1 ] && [ "${XNU_SOURCE_STORAGE:-0}" != 1 ] && [ "${XNU_NATIVE_UFS:-0}" != 1 ]; }'
         assert old in text, 'Expected OWNER_ROOT_TRUST guard not found in build-xnu-4k-baseline.sh'
-        p.write_text(text.replace(old, new, 1))
+        text = text.replace(old, new, 1)
+        # Both the linker and the incremental build stamp must use the configured GPU archive.
+        gpu = '$ROOT/build/adreno740/libAdreno740.a'
+        assert text.count(gpu) == 2, 'Adreno archive references changed upstream'
+        p.write_text(text.replace(gpu, '${XNU_NATIVE_ADRENO_ARCHIVE:-' + gpu + '}'))
 
         cap = Path('patches/xnu/native-4k-bootstrap-capacity.patch')
         cap_text = cap.read_text()
