@@ -36,6 +36,42 @@ index e7debb5..04fd3b4 100644
          out->points[out->count].x=(uint16_t)(((uint16_t)p[1]<<4)|(p[3]>>4));
          out->points[out->count].y=(uint16_t)(((uint16_t)p[2]<<4)|(p[3]&0x0fu));
          out->count++;
+diff --git a/scripts/build-gop-legacy-display.py b/scripts/build-gop-legacy-display.py
+index ff8c0e2..cdf56eb 100644
+--- a/scripts/build-gop-legacy-display.py
++++ b/scripts/build-gop-legacy-display.py
+@@ -52,10 +52,16 @@ archive = OUT / 'libNativeLegacyDisplay.late.a'
+ if not board_kernel.exists():
+     stub_c = OUT / 'FirstPassStub.c'
+     stub_o = OUT / 'FirstPassStub.o'
++    # Adreno and BootProgress link before the presenter and telemetry objects exist.
+     stub_c.write_text(
++        '#include <stddef.h>\n'
+         'void native_legacy_display_probe(void) {}\n'
+         'void native_legacy_display_late_probe(void) {}\n'
+         'int xun_rpm_boost_clocks(void) { return 0; }\n'
++        'int native_gop_handoff_call(unsigned op, void *task, const void *in, size_t n, void *out, size_t m) { return -1; }\n'
++        'void *native_gop_handoff_memory(void) { return NULL; }\n'
++        'volatile int xun_battery_stats[12] = {0}, tb128fu_gpu_error = 0;\n'
++        'volatile unsigned tb128fu_gpu_stage_req = 0, tb128fu_gpu_stage_done = 0, tb128fu_gpu_step = 0;\n'
+     )
+     sdk = run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+     run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-isysroot', sdk,
+@@ -547,12 +553,12 @@ if a610.exists():
+     a740_dir = ROOT / 'build/adreno740'
+     a740_dir.mkdir(parents=True, exist_ok=True)
+     a740 = a740_dir / 'libAdreno740.a'
+-    shutil.copyfile(a610, a740)
+     accel_dir = ROOT / 'build/adreno740-accelerator'
+     for extra in ('NativeAdrenoAccelerator.late.o', 'original-bindings.o'):
+         p = accel_dir / extra
+         if p.exists():
+-            run(['xcrun', 'ar', 'rcs', a740, p])
++            run(['xcrun', 'ar', 'rcs', a610, p])
++    shutil.copyfile(a610, a740)
+ unstripped = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped'
+ unstripped.unlink(missing_ok=True)
+ 
 diff --git a/scripts/build-macos-local.sh b/scripts/build-macos-local.sh
 index 8b2d0c0..824d9aa 100644
 --- a/scripts/build-macos-local.sh

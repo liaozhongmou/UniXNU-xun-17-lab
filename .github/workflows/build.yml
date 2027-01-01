@@ -209,6 +209,16 @@ jobs:
         python3 unixnu build kernel -D ../UniXNU-xun
         # Second pass links the real ShengPlatformPower.cpp against pass-1's kernel.macho instead of FirstPassStub.c.
         python3 unixnu build kernel -D ../UniXNU-xun
+        cd out/xun/tree/build
+        xcrun ar -t native-legacy-display/libNativeLegacyDisplay.late.a > display.list
+        xcrun ar -t sheng-platform-power/libShengPlatformPower.a > power.list
+        xcrun ar -t adreno610/libAdreno610.a > gpu.list
+        if grep -F FirstPassStub display.list power.list; then exit 1; fi
+        for obj in XunBattery.o GpuProbe.o NativeGOPPresenter.late.o NvtProtocol.o; do
+          grep -Fx "$obj" display.list
+        done
+        grep -Fx ShengPlatformPower.late.o power.list
+        grep -Fx NativeAdrenoAccelerator.late.o gpu.list
     - name: Fetch Trust Caches & Build Payload Volume (payload.img)
       working-directory: UniXNU
       env:
