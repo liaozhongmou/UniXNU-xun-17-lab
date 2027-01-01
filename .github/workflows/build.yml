@@ -123,6 +123,12 @@ jobs:
         code = abi.read_text()
         assert code.count("['xcrun', 'c++filt']") == 1
         abi.write_text(code.replace("['xcrun', 'c++filt']", "['llvm-cxxfilt', '--no-strip-underscore']"))
+        # The optional early panic overlay assumes empty padding which this compiler uses.
+        # Leave the compiled kernel intact. Normal BootProgress stays enabled.
+        board = Path('../UniXNU-xun/board.toml')
+        spec = board.read_text()
+        assert spec.count('panic_screen = true') == 1 and 'entry_probe_reset_delay = 0' in spec
+        board.write_text(spec.replace('panic_screen = true', 'panic_screen = false'))
         PY
         test "$(printf '%s\n' _ZN15NativeEmmcBlock4freeEv | llvm-cxxfilt --no-strip-underscore)" = 'NativeEmmcBlock::free()'
         python3 unixnu ipsw fetch KernelCache OS -D ../UniXNU-xun
