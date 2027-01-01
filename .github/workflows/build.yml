@@ -108,6 +108,16 @@ jobs:
         cap_new = '#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 24)'
         assert cap_old in cap_text, 'Expected BOOTSTRAP_TABLE_SIZE 16-page entry missing'
         cap.write_text(cap_text.replace(cap_old, cap_new, 1))
+        # Xcode 26.3 rejects this 26.6-only warning switch under -Werror.
+        flag = "'-Wno-unnecessary-virtual-specifier'"
+        for folder in (Path('scripts'), Path('../UniXNU-xun/scripts')):
+            for source in folder.glob('*.py'):
+                code = source.read_text()
+                if flag in code:
+                    fixed = code.replace(flag + ',', '').replace(flag + ']', ']')
+                    assert flag not in fixed, source
+                    compile(fixed, str(source), 'exec')
+                    source.write_text(fixed)
         PY
         python3 unixnu ipsw fetch KernelCache OS -D ../UniXNU-xun
         cp ../UniXNU-xun/package/xnu-patches/native-smp-type-clusters.patch patches/xnu/
