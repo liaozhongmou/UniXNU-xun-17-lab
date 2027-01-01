@@ -1,7 +1,16 @@
 diff --git a/board.toml b/board.toml
-index 59e83a7..8dac243 100644
+index 59e83a7..4dccb01 100644
 --- a/board.toml
 +++ b/board.toml
+@@ -11,7 +11,7 @@ description = "Xiaomi Redmi Pad SE 11\" (xun)"
+ kit = "xun"
+ 
+ [components]
+-include = ["ArmDTPlatform", "ArmCpu", "GopFramebuffer", "SoftwareAES", "AppleKeyStoreState", "XnuPrelink", "DarwinBoot"]
++include = ["ArmDTPlatform", "ArmCpu", "GopFramebuffer", "SoftwareAES", "AppleKeyStoreState", "XnuPrelink", "DarwinBoot", "VerifiedRoot"]
+ 
+ # The same target OS image as UniXNU-sheng: the unchanged iPad7,1 iPadOS 17.7.11 restore image.
+ [ipsw]
 @@ -154,7 +154,8 @@ kernel_compression = "none"
  # trust cache and Data seed. DarwinBoot is part of the firmware volume.
  [payload]
@@ -12,6 +21,331 @@ index 59e83a7..8dac243 100644
  timeout = 2
  loader = "firmware"
  title = "iPadOS 17.7.11 (xun)"
+@@ -223,10 +224,8 @@ kernel_args = [
+ [payload.adt]
+ tool = "scripts/make-xun-adt.py"
+ chip_id = "207"
+-# 4 GiB, the iPad7,1's memory size (sheng, the board that runs iPadOS, owns 0x130000000). The firmware maps the free 0x80000000..0x1c0000000 run as one region. The first
+-# boots used 2 GiB: iPadOS reached SpringBoard with 97 processes, but free memory fell to about 5 MiB.
+-# Bump from 2 GiB (which left ~4 MiB free at 130 procs) to ~2.94 GiB inside MemoryMapLib's verified RAM Pool 2 (0x80000000..0x140000000, leaving 64 MiB headroom for 2 MiB alignment and EDK2 allocations).
+-owned_memory_size = "0x1B8000000"
++# Request only the fallback RAM Pool 2 span less 64 MiB for alignment and firmware.
++owned_memory_size = "0xBC000000"
+ root_match_volume_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2"   # the OS volume of the same IPSW
+ # All eight cores (boot CPU 0 first): 0..3 Cortex-A53 (Kryo Silver), 0x100..0x103 Cortex-A73. ArmCpu starts the
+ # others with PSCI CPU_ON under sheng-smp=1; "0" keeps the boot CPU only.
+diff --git a/drivers/XunEmmc/NativeEmmc.cpp b/drivers/XunEmmc/NativeEmmc.cpp
+index ac4580a..f7aa27e 100644
+--- a/drivers/XunEmmc/NativeEmmc.cpp
++++ b/drivers/XunEmmc/NativeEmmc.cpp
+@@ -19,6 +19,7 @@
+ 
+ #include "RootLayout.h"
+ #include "SdhciMsm.h"
++#include "XunVerifiedRoot.h"
+ 
+ #ifndef XNU_OWNER_ROOT_VOLUME_UUID
+ #define XNU_OWNER_ROOT_VOLUME_UUID "04769D26-2CA0-4825-B443-E2E5F88300F2"
+@@ -67,7 +68,7 @@ volatile uint32_t native_verified_block_root_uuid_match = 0;
+ volatile uint32_t native_verified_block_wrong_uuid_refused = 0;
+ char native_verified_block_root_uuid[37] = {};
+ 
+-extern const uint8_t verified_root_key[] __attribute__((weak_import));
++extern const struct vr_crypto vr_xnu_crypto;
+ int xun_rpm_boost_clocks(void) __attribute__((weak_import));
+ 
+ volatile uint32_t native_emmc_hs400 = 0;
+@@ -93,10 +94,17 @@ namespace {
+ 
+ using xun_emmc::SdhciController;
+ 
++struct VolumePolicy {
++  uint8_t *bytes;
++  size_t allocation;
++  vr_view view;
++};
++
+ struct ControllerState {
+   SdhciController sdhci;
+   IOLock *gate = nullptr;
+   EmmcRootLayout layout = {};
++  VolumePolicy osPolicy = {}, systemPolicy = {};
+   uint8_t *bounceBuf = nullptr;
+   static constexpr size_t kBounceBytes = xun_emmc::kMaxChunkSectors * kEmmcSectorBytes;
+   bool dataStoreOpen = false;
+@@ -105,6 +113,15 @@ struct ControllerState {
+ 
+ ControllerState *gCtrlState = nullptr;
+ 
++bool loadPolicy(ControllerState *state, const RootWindowDesc &w, const char *uuid, VolumePolicy &p) {
++  p.allocation = xun_root_detail::policyAllocation(state->layout, w);
++  if (!p.allocation) return false;
++  p.bytes = static_cast<uint8_t *>(IOMalloc(p.allocation));
++  const uint64_t lba = state->layout.userdataFirstLba + w.policyUserdataOffset / kEmmcSectorBytes;
++  return p.bytes && state->sdhci.readSectors(lba, static_cast<uint32_t>(p.allocation / kEmmcSectorBytes), p.bytes) &&
++         xun_root_detail::openVolume(w, p.bytes, uuid, vr_xnu_crypto, &p.view);
++}
++
+ void sha256Adapter(const void *data, size_t len, uint8_t out[32]) {
+   SHA256_CTX ctx;
+   SHA256_Init(&ctx);
+@@ -149,6 +166,7 @@ class NativeEmmcBlock : public IOBlockStorageDevice {
+ 
+   ControllerState *ctrl = nullptr;
+   RootWindowDesc window = {};
++  const vr_view *verified = nullptr;
+   char expectedUuid[37] = {};
+   char deviceName[40] = {};
+   bool online = false;
+@@ -232,6 +250,7 @@ bool NativeEmmcBlock::initWithWindow(ControllerState *state, const RootWindowDes
+   if (!state || !win.present || !win.sectorCount || !uuid) return false;
+   ctrl = state;
+   window = win;
++  verified = &win == &state->layout.os ? &state->osPolicy.view : &state->systemPolicy.view;
+   readOnly = ro;
+   strlcpy(expectedUuid, uuid, sizeof(expectedUuid));
+   snprintf(deviceName, sizeof(deviceName), "Xun eMMC %s", win.name);
+@@ -250,9 +269,10 @@ bool NativeEmmcBlock::start(IOService *provider) {
+   if (!IOBlockStorageDevice::start(provider)) return false;
+   if (!ctrl || !window.sectorCount) return false;
+ 
+-  // Smoke-read sector 0 of this window before publishing IOMedia.
++  // Authenticate block zero before publishing IOMedia.
+   IOLockLock(ctrl->gate);
+-  bool ok = ctrl->sdhci.readSectors(window.startLba, 1U, ctrl->bounceBuf);
++  bool ok = ctrl->sdhci.readSectors(window.startLba, VR_BLOCK_BYTES / kEmmcSectorBytes, ctrl->bounceBuf) &&
++            vr_verify_block(verified, 0, ctrl->bounceBuf, VR_BLOCK_BYTES, &vr_xnu_crypto) == VR_OK;
+   IOLockUnlock(ctrl->gate);
+   if (!ok) return false;
+ 
+@@ -306,12 +326,18 @@ IOReturn NativeEmmcBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 bl
+ 
+   IOLockLock(ctrl->gate);
+   if (online && totalBytes) {
+-    const uint32_t sectors = static_cast<uint32_t>(totalBytes / kEmmcSectorBytes);
+-    const uint64_t lba = window.startLba + block;
+-    if (ctrl->sdhci.readSectorsToDesc(lba, sectors, buffer, 0ULL, ctrl->bounceBuf)) {
++    auto read = [this](uint64_t off, size_t bytes, uint8_t *dst) {
++      return ctrl->sdhci.readSectors(window.startLba + off / kEmmcSectorBytes,
++                                     static_cast<uint32_t>(bytes / kEmmcSectorBytes), dst);
++    };
++    auto copy = [buffer](uint64_t off, const uint8_t *src, size_t bytes) {
++      return buffer->writeBytes(off, src, bytes) == bytes;
++    };
++    if (xun_root_detail::readVerified(*verified, vr_xnu_crypto, block * kEmmcSectorBytes, totalBytes,
++                                      ctrl->bounceBuf, ControllerState::kBounceBytes, read, copy)) {
+       actual = totalBytes;
+-      native_ufs_block_reads = native_ufs_block_reads + sectors;
+-      native_ufs_verified_blocks = native_ufs_verified_blocks + sectors;
++      native_ufs_block_reads = native_ufs_block_reads + count;
++      native_ufs_verified_blocks = native_ufs_verified_blocks + count;
+       result = kIOReturnSuccess;
+     } else {
+       native_emmc_last_err_int = ctrl->sdhci.lastErrInt;
+@@ -463,6 +489,13 @@ bool NativeUfs::start(IOService *provider) {
+     return false;
+   }
+ 
++  if (state->layout.userdataLastLba >= state->sdhci.sectorCount ||
++      !loadPolicy(state, state->layout.os, XNU_OWNER_ROOT_VOLUME_UUID, state->osPolicy) ||
++      !loadPolicy(state, state->layout.systemOs, XNU_OWNER_CACHE_VOLUME_UUID, state->systemPolicy)) {
++    native_ufs_integrity_failures = native_ufs_integrity_failures + 1U;
++    IOLog("NativeEmmc: volume authentication failed before publication\n");
++    return false;
++  }
+   native_emmc_userdata_first_lba = state->layout.userdataFirstLba;
+   native_emmc_userdata_last_lba = state->layout.userdataLastLba;
+   state->dataWindow = state->layout.data;
+@@ -520,6 +553,8 @@ void NativeUfs::stop(IOService *provider) {
+ void NativeUfs::free() {
+   if (gCtrlState == state) gCtrlState = nullptr;
+   if (state) {
++    if (state->osPolicy.bytes) IOFree(state->osPolicy.bytes, state->osPolicy.allocation);
++    if (state->systemPolicy.bytes) IOFree(state->systemPolicy.bytes, state->systemPolicy.allocation);
+     state->sdhci.release();
+     if (state->bounceBuf) { IOFree(state->bounceBuf, ControllerState::kBounceBytes); state->bounceBuf = nullptr; }
+     if (state->gate) { IOLockFree(state->gate); state->gate = nullptr; }
+diff --git a/drivers/XunEmmc/RootLayout.h b/drivers/XunEmmc/RootLayout.h
+index 137f1f4..280b3cd 100644
+--- a/drivers/XunEmmc/RootLayout.h
++++ b/drivers/XunEmmc/RootLayout.h
+@@ -298,7 +298,7 @@ inline bool parseEmmcRootLayout(ReadFn readSectors, ShaFn sha256,
+     ShngPolicyHeader pol = {};
+     memcpy(&pol, scratch16K, sizeof(pol));
+     if (pol.magic == kShngPolicyMagic && pol.version == 1U &&
+-        pol.entryBytes == sizeof(ShngPolicyEntry) && pol.count <= 40U) {
++        pol.entryBytes == sizeof(ShngPolicyEntry) && pol.count == 2U) {
+       sha256(&pol, 4064U, digest);
+       if (memcmp(digest, pol.sha256, 32U) == 0) {
+         out->policiesPresent = true;
+@@ -307,6 +307,7 @@ inline bool parseEmmcRootLayout(ReadFn readSectors, ShaFn sha256,
+           memcpy(&pe, pol.entries + i * sizeof(ShngPolicyEntry), sizeof(pe));
+           auto attach = [&](RootWindowDesc &w) {
+             if (w.present && xun_root_detail::nameEquals(w.name, pe.name) &&
++                pe.blockSize == kShngBlockBytes && pe.flags == 1U &&
+                 pe.size >= 544ULL && pe.offset <= userdataTotalBytes &&
+                 pe.size <= userdataTotalBytes - pe.offset) {
+               w.hasPolicy = true;
+diff --git a/drivers/XunEmmc/XunRootKey.h b/drivers/XunEmmc/XunRootKey.h
+new file mode 100644
+index 0000000..58aef88
+--- /dev/null
++++ b/drivers/XunEmmc/XunRootKey.h
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include "verified_root.h"
++
++// Public key for this project's additional read-only volume manifests.
++static constexpr uint8_t kXunRootKey[VR_KEY_BYTES] = {
++  0x56, 0x52, 0x4f, 0x4f, 0x54, 0x4b, 0x45, 0x59, 0xc4, 0x7a, 0xe4, 0xc5, 0x70, 0xf4, 0xf2, 0x4a,
++  0x63, 0x19, 0x90, 0x5b, 0x59, 0x59, 0x73, 0x9f, 0xcc, 0xc1, 0x88, 0xff, 0x19, 0xc5, 0x84, 0x13,
++  0xef, 0x90, 0x2f, 0x08, 0xbd, 0xe4, 0x02, 0xb7, 0x50, 0x08, 0xdf, 0xd4, 0x72, 0x50, 0x29, 0x71,
++  0xe0, 0xb7, 0xd7, 0x79, 0xce, 0xde, 0xe1, 0x6a, 0xa3, 0x18, 0x31, 0x9b, 0x0c, 0x59, 0x96, 0xa7,
++  0x48, 0x65, 0xbc, 0x21, 0x37, 0xa0, 0x34, 0x12, 0x83, 0x0b, 0x35, 0x72, 0xc4, 0xd1, 0x21, 0x8b,
++  0x66, 0xca, 0xdb, 0x62, 0xa7, 0x22, 0x40, 0xdf, 0x42, 0xf1, 0x82, 0x82, 0xca, 0x11, 0xa8, 0x87,
++  0xb6, 0x5c, 0xd2, 0xad, 0xca, 0xe6, 0xf1, 0xf8, 0xa9, 0x0b, 0x24, 0x55, 0x15, 0xb9, 0xca, 0xcf,
++  0x3f, 0x77, 0xa4, 0xbc, 0xe6, 0x67, 0xc1, 0xcd, 0xe6, 0x95, 0x54, 0x83, 0xe7, 0x0c, 0x66, 0x54,
++  0xf7, 0xfd, 0x7b, 0xfc, 0xf1, 0x98, 0x57, 0x27, 0x3d, 0x94, 0xd4, 0xa9, 0x73, 0xaa, 0xf5, 0x99,
++  0x42, 0x2f, 0xca, 0x9c, 0x1b, 0x91, 0x2d, 0xbb, 0x0e, 0x8c, 0x14, 0x26, 0xb9, 0xc6, 0x22, 0x20,
++  0xda, 0x22, 0x47, 0x87, 0x41, 0x46, 0xb0, 0x91, 0xd7, 0xe5, 0x80, 0xce, 0x37, 0x3d, 0x22, 0x36,
++  0xe9, 0xef, 0x72, 0xc8, 0xb3, 0xc0, 0x82, 0xc6, 0x2b, 0xdb, 0xaf, 0x80, 0x1a, 0xe1, 0x0e, 0x36,
++  0x7d, 0xc8, 0x15, 0xb0, 0xcc, 0xe4, 0x6e, 0x6a, 0xa3, 0x3b, 0x59, 0x26, 0xc3, 0xad, 0xd3, 0x5a,
++  0x6c, 0xd2, 0xf7, 0xf0, 0x21, 0xff, 0x89, 0xc1, 0xb3, 0x9b, 0xa4, 0x82, 0x9e, 0xc8, 0x34, 0x54,
++  0xfb, 0x75, 0x70, 0xde, 0x18, 0xd6, 0xe4, 0x84, 0xe7, 0xd4, 0x91, 0x29, 0x3d, 0xf0, 0x35, 0x35,
++  0xbb, 0x70, 0x5d, 0xce, 0x16, 0xe0, 0x01, 0x34, 0x9a, 0xf6, 0xdc, 0x7c, 0x32, 0x0b, 0x3f, 0x4a,
++  0x41, 0x2c, 0x09, 0x38, 0xd3, 0x3f, 0xd4, 0x07, 0xca, 0xb9, 0xd6, 0xce, 0x83, 0xa7, 0x4e, 0x94,
++  0x11, 0x48, 0x23, 0xde, 0xd7, 0xc9, 0xce, 0xd4, 0xda, 0x19, 0x14, 0x44, 0xb9, 0x2c, 0x3a, 0x43,
++  0x28, 0xb5, 0x2a, 0x26, 0xcd, 0xe9, 0xbf, 0xf7, 0x51, 0x40, 0x7d, 0x96, 0xe3, 0x34, 0x24, 0xed,
++  0xfe, 0x43, 0x1d, 0x8c, 0x27, 0xf5, 0x2b, 0x8e, 0x07, 0x13, 0xb1, 0x68, 0x3e, 0xf4, 0x2e, 0xb4,
++  0x42, 0x1c, 0x34, 0xb9, 0x07, 0xb0, 0xb8, 0x06, 0x61, 0x77, 0xdb, 0x4a, 0x69, 0x59, 0x18, 0xeb,
++  0x52, 0x54, 0x0a, 0x49, 0x10, 0xde, 0xc0, 0x77, 0x2d, 0xd4, 0x55, 0x34, 0x7f, 0xf5, 0x28, 0xbe,
++  0x47, 0xa8, 0x7e, 0x17, 0xc2, 0x0c, 0xd2, 0x44, 0xae, 0x6a, 0x02, 0x07, 0x99, 0xc5, 0x24, 0x30,
++  0x8e, 0x14, 0xd2, 0x9a, 0x2f, 0xd9, 0x98, 0x8e, 0x43, 0x81, 0x1a, 0xff, 0x4b, 0xc1, 0x0f, 0xbe,
++  0xc7, 0x21, 0x9f, 0xa8, 0x22, 0xef, 0xca, 0xe7, 0x01, 0x00, 0x01,
++};
+diff --git a/drivers/XunEmmc/XunVerifiedRoot.h b/drivers/XunEmmc/XunVerifiedRoot.h
+new file mode 100644
+index 0000000..c488b1d
+--- /dev/null
++++ b/drivers/XunEmmc/XunVerifiedRoot.h
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include "RootLayout.h"
++#include "XunRootKey.h"
++
++namespace xun_root_detail {
++
++inline size_t policyAllocation(const EmmcRootLayout &layout, const RootWindowDesc &w) {
++  if (!layout.policiesPresent || layout.windowCount != 2 || !w.hasPolicy ||
++      w.flags != 1 || w.blockSize != kEmmcSectorBytes || !w.byteSize ||
++      w.byteSize > (8ULL << 30) || w.byteSize % kEmmcSectorBytes ||
++      layout.imageBytes > layout.userdataSectors * kEmmcSectorBytes ||
++      w.userdataOffset < 8192 || w.userdataOffset > layout.imageBytes ||
++      w.byteSize > layout.imageBytes - w.userdataOffset) return 0;
++  const size_t blocks = (w.byteSize + VR_BLOCK_BYTES - 1) / VR_BLOCK_BYTES;
++  const size_t bytes = VR_HEADER_BYTES + VR_SIGNATURE_BYTES + blocks * 32;
++  const size_t allocation = (bytes + 511U) & ~size_t(511U);
++  if (w.policyByteSize != bytes || w.policyUserdataOffset % VR_BLOCK_BYTES ||
++      w.policyUserdataOffset < layout.os.userdataOffset + layout.os.byteSize ||
++      w.policyUserdataOffset < layout.systemOs.userdataOffset + layout.systemOs.byteSize ||
++      w.policyUserdataOffset > layout.imageBytes ||
++      allocation > layout.imageBytes - w.policyUserdataOffset) return 0;
++  return allocation;
++}
++
++inline bool openVolume(const RootWindowDesc &w, const uint8_t *policy, const char *uuid,
++                       const vr_crypto &crypto, vr_view *out) {
++  vr_view view = {};
++  uint8_t digest[32];
++  if (!crypto.sha256(policy, w.policyByteSize, digest) ||
++      memcmp(digest, w.policySha256, sizeof(digest)) ||
++      vr_open(policy, w.policyByteSize, kXunRootKey, 1, &crypto, &view) != VR_OK ||
++      view.image_bytes != w.byteSize || memcmp(view.image_sha256, w.sha256, 32)) return false;
++  const char hex[] = "0123456789ABCDEF";
++  for (unsigned i = 0; i < 16; ++i) {
++    if ((i == 4 || i == 6 || i == 8 || i == 10) && *uuid++ != '-') return false;
++    if (*uuid++ != hex[view.volume_uuid[i] >> 4] || *uuid++ != hex[view.volume_uuid[i] & 15])
++      return false;
++  }
++  if (*uuid) return false;
++  *out = view;
++  return true;
++}
++
++// Authenticate whole 4 KiB blocks before copying even a single requested sector.
++// The final block of the expanded 21H461 OS is only 1536 bytes.
++template <typename Read, typename Copy>
++inline bool readVerified(const vr_view &view, const vr_crypto &crypto, uint64_t offset,
++                         uint64_t length, uint8_t *scratch, size_t capacity, Read read, Copy copy) {
++  if (!length || offset >= view.image_bytes || length > view.image_bytes - offset ||
++      !capacity || capacity % VR_BLOCK_BYTES) return false;
++  uint64_t done = 0;
++  while (done < length) {
++    const size_t skip = (offset + done) % VR_BLOCK_BYTES;
++    const uint64_t start = offset + done - skip;
++    const uint64_t needed = (skip + length - done + VR_BLOCK_BYTES - 1) / VR_BLOCK_BYTES;
++    size_t bytes = needed > capacity / VR_BLOCK_BYTES ? capacity : needed * VR_BLOCK_BYTES;
++    if (bytes > view.image_bytes - start) bytes = view.image_bytes - start;
++    if (!read(start, bytes, scratch)) return false;
++    for (size_t pos = 0; pos < bytes; pos += VR_BLOCK_BYTES) {
++      const size_t n = bytes - pos < VR_BLOCK_BYTES ? bytes - pos : VR_BLOCK_BYTES;
++      if (vr_verify_block(&view, (start + pos) / VR_BLOCK_BYTES, scratch + pos, n, &crypto)
++          != VR_OK) return false;
++    }
++    const size_t take = bytes - skip < length - done ? bytes - skip : length - done;
++    if (!copy(done, scratch + skip, take)) return false;
++    done += take;
++  }
++  return true;
++}
++}  // namespace xun_root_detail
+diff --git a/package/BootProgress.c b/package/BootProgress.c
+index 157f57f..292199e 100644
+--- a/package/BootProgress.c
++++ b/package/BootProgress.c
+@@ -776,7 +776,7 @@ static void process_monitor(void *arg, wait_result_t result) {
+ }
+ // Visual touch check on the diagnostic page. The text renderer repaints whole rows up to column BP_COLS-1 about once a
+ // second, so anything drawn there is wiped again; the strip to the right of the text (x >= 120 columns) is never touched
+-// by it. A scaled copy of the panel (the 30480x20320 touch axes) is kept there: a frame, coloured corner markers inside
++// by it. A scaled copy of the panel (the 12000x19200 touch axes) is kept there: a frame, coloured corner markers inside
+ // it (top-left red, top-right green, bottom-left blue, bottom-right yellow, on the touch controller's own axes) and a
+ // persistent dot trail for every contact, so a photograph taken after the finger is gone still shows where it went.
+ static void touch_fill(unsigned x0,unsigned y0,unsigned x1,unsigned y1,uint32_t color) {
+@@ -1078,12 +1078,15 @@ static void touch_overlay_locked(void) {
+   if(!display.bound || __atomic_load_n(&display.yield_requested,__ATOMIC_ACQUIRE))return;
+   static const uint32_t palette[4]={0xffff4040,0xff40ff40,0xff4080ff,0xffffff40};
+   static unsigned frame_drawn;
++  enum { axisW=12000, axisH=19200 }; // TouchProbe.cpp publishes 0..axis-1.
+   unsigned textEnd=(BP_COLS)*6*display.scale+8;
+   unsigned padX=textEnd,padW=display.width>textEnd+40?display.width-textEnd-24:0;
++  unsigned padY=(unsigned)((uint64_t)display.height*45/100);
++  unsigned fitW=padY<30?0:(unsigned)((uint64_t)(display.height-padY-9)*axisW/axisH);
++  if(padW>fitW)padW=fitW;
+   touch_pad_w=padW;
+   if(padW<200)return;
+-  unsigned padH=(unsigned)((uint64_t)padW*20320/30480),padY=display.height*45/100;
+-  if(padY+padH+8>=display.height)return;
++  unsigned padH=(unsigned)((uint64_t)padW*axisH/axisW);
+   // Frame, corner markers and heartbeat about once a second (they are tens of thousands of uncached stores, far too much
+   // for every 30 ms pass); dots are never erased, so the trail persists in between.
+   static unsigned decor_pass;
+@@ -1103,9 +1106,10 @@ static void touch_overlay_locked(void) {
+   __asm__ volatile("dmb ish" ::: "memory");
+   if(__atomic_load_n(&native_touch_seq,__ATOMIC_ACQUIRE)!=seq)return;
+   for(unsigned i=0;i<n;++i) {
+-    if(xs[i]<0||ys[i]<0)continue;
+-    unsigned px=padX+(unsigned)((uint64_t)xs[i]*padW/30480),py=padY+(unsigned)((uint64_t)ys[i]*padH/20320);
+-    if(px<padX+4||py<padY+4||px+4>=padX+padW||py+4>=padY+padH)continue;
++    if((unsigned)xs[i]>=axisW||(unsigned)ys[i]>=axisH)continue;
++    // Keep the entire 9x9 dot inside the pad, including at the four corners.
++    unsigned px=padX+4+(unsigned)(((uint64_t)xs[i]*(padW-9)+(axisW-1)/2)/(axisW-1));
++    unsigned py=padY+4+(unsigned)(((uint64_t)ys[i]*(padH-9)+(axisH-1)/2)/(axisH-1));
+     // One colour per contact slot; the newest dot gets a white centre so the direction of a swipe is visible.
+     touch_fill(px-4,py-4,px+4,py+4,i<4?palette[i]:0xffffffff);
+     touch_fill(px-1,py-1,px+1,py+1,0xffffffff);
 diff --git a/package/NvtProtocol.c b/package/NvtProtocol.c
 index e7debb5..04fd3b4 100644
 --- a/package/NvtProtocol.c
@@ -73,7 +407,7 @@ index ff8c0e2..cdf56eb 100644
  unstripped.unlink(missing_ok=True)
  
 diff --git a/scripts/build-macos-local.sh b/scripts/build-macos-local.sh
-index 8b2d0c0..824d9aa 100644
+index 8b2d0c0..df0d2fc 100644
 --- a/scripts/build-macos-local.sh
 +++ b/scripts/build-macos-local.sh
 @@ -10,7 +10,11 @@ ROOT_DIR="$(cd "${DEVICE_DIR}/.." && pwd)"
@@ -93,7 +427,7 @@ index 8b2d0c0..824d9aa 100644
  # 2. Build Apple Device Trees (.adt)
  echo "--> Generating Apple Device Trees..."
  mkdir -p "${DEVICE_DIR}/out/xun"
-+adt_args=(--dram-size 0x200000000 --owned-memory-size 0x1B8000000 --ipad-identity
++adt_args=(--dram-size 0x200000000 --owned-memory-size 0xBC000000 --ipad-identity
 +          --root-match-volume-uuid 04769D26-2CA0-4825-B443-E2E5F88300F2)
  python3 "${DEVICE_DIR}/scripts/make-xun-adt.py" \
 -    --dram-size 0x180000000 \
@@ -127,6 +461,47 @@ index 8b2d0c0..824d9aa 100644
  
 -echo "=== Build complete! Boot artifacts located in out/xun/ ==="
 +echo "=== Local steps finished. Packaging boot.img is a separate step. ==="
+diff --git a/scripts/build-xun-emmc.py b/scripts/build-xun-emmc.py
+index ec6ad25..e2fc14f 100644
+--- a/scripts/build-xun-emmc.py
++++ b/scripts/build-xun-emmc.py
+@@ -8,6 +8,7 @@ original-bindings.S, and archives both:
+   - build/xun-emmc/libXunEmmc.a
+   - build/sheng-ufs/libShengUfs.a  (for upstream XNU_NATIVE_UFS=1 linkage)
+ """
++import json
+ import shutil
+ import subprocess
+ 
+@@ -30,10 +31,12 @@ def main():
+     audit_methods, possible = resolve_storage_bindings(record, out)
+ 
+     source = ROOT / 'drivers/XunEmmc/NativeEmmc.cpp'
++    vr = ROOT / 'kits/VerifiedRoot'
++    flags = ['-I', str(vr / 'include'), '-mgeneral-regs-only']
+     obj = out / 'NativeEmmc.o'
+     cmd = build_compile_cmd(
+         record, source, obj,
+-        ['-I', str(storage_include), '-mgeneral-regs-only']
++        ['-I', str(storage_include), *flags]
+     )
+     res = subprocess.run(cmd, cwd=record['directory'], capture_output=True, text=True)
+     if res.returncode:
+@@ -45,6 +48,14 @@ def main():
+     archive = out / 'libXunEmmc.a'
+     archive.unlink(missing_ok=True)
+     members = [str(obj)] + ([str(bind_obj)] if bind_obj else [])
++    # Use the kernel's C recipe for the pinned VerifiedRoot kit and XNU adapter.
++    recipe = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json'
++    c_record = json.loads(recipe.read_text().strip().rstrip(','))
++    for src in (vr / 'src/verified_root.c', vr / 'adapters/xnu_crypto.c'):
++        dest = out / (src.stem + '.o')
++        cmd = build_compile_cmd(c_record, src, dest, flags)
++        subprocess.run(cmd, cwd=c_record['directory'], check=True)
++        members.append(str(dest))
+     subprocess.run(['xcrun', 'ar', 'rcs', str(archive), *members], check=True)
+ 
+     ufs_archive = ROOT / 'build/sheng-ufs/libShengUfs.a'
 diff --git a/scripts/check-xun.py b/scripts/check-xun.py
 index 269ee31..fec7f22 100644
 --- a/scripts/check-xun.py
@@ -474,10 +849,10 @@ index 0000000..6cbf907
 +}
 diff --git a/tests/test_xun_limits.py b/tests/test_xun_limits.py
 new file mode 100644
-index 0000000..bfe8d74
+index 0000000..ff0ccff
 --- /dev/null
 +++ b/tests/test_xun_limits.py
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,86 @@
 +"""Host-only checks. All payloads and firmware volumes are synthetic."""
 +from pathlib import Path
 +import struct
@@ -528,6 +903,8 @@ index 0000000..bfe8d74
 +    def test_board_payload_fits(self):
 +        spec = tomllib.loads((ROOT / 'board.toml').read_text(encoding='utf8'))['payload']
 +        self.assertLessEqual(spec['size_mib'], 56)
++        # Bound the request by the fallback 3 GiB RAM pool less 64 MiB.
++        self.assertLessEqual(int(spec['adt']['owned_memory_size'], 0), 0xbc000000)
 +        self.assertEqual(self.generate(int(spec['dram_size'], 0),
 +                                       int(spec['adt']['owned_memory_size'], 0)).returncode, 0)
 +
