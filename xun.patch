@@ -1,5 +1,5 @@
 diff --git a/board.toml b/board.toml
-index 59e83a7..4dccb01 100644
+index 59e83a7..dab5893 100644
 --- a/board.toml
 +++ b/board.toml
 @@ -11,7 +11,7 @@ description = "Xiaomi Redmi Pad SE 11\" (xun)"
@@ -21,6 +21,17 @@ index 59e83a7..4dccb01 100644
  timeout = 2
  loader = "firmware"
  title = "iPadOS 17.7.11 (xun)"
+@@ -171,8 +172,8 @@ trust_cache_sha256 = [
+   "8900d6a93d7a59ce1a872a5c081e559f4240a218f97e12d44d22dda46644d68f",
+ ]
+ # The generic arguments of the sheng image that apply to this kernel. sheng-pmgr=2 publishes the original PMGR nub
+-# through the bridge, which reads and writes no hardware. sheng-data-persist=2 keeps the 8 GiB packed Data seed writable
+-# through the userdata store window (a seed above 2 GiB has no volatile backing).
++# through the bridge, which reads and writes no hardware. This two-volume image exposes no writable
++# eMMC Data window, so the 1 GiB sparse Data seed is volatile even with sheng-data-persist=2.
+ kernel_args = [
+   "debug=0x14e",
+   "kt_fixed_zones=120",
 @@ -223,10 +224,8 @@ kernel_args = [
  [payload.adt]
  tool = "scripts/make-xun-adt.py"
@@ -35,7 +46,7 @@ index 59e83a7..4dccb01 100644
  # All eight cores (boot CPU 0 first): 0..3 Cortex-A53 (Kryo Silver), 0x100..0x103 Cortex-A73. ArmCpu starts the
  # others with PSCI CPU_ON under sheng-smp=1; "0" keeps the boot CPU only.
 diff --git a/drivers/XunEmmc/NativeEmmc.cpp b/drivers/XunEmmc/NativeEmmc.cpp
-index ac4580a..f7aa27e 100644
+index ac4580a..a99af92 100644
 --- a/drivers/XunEmmc/NativeEmmc.cpp
 +++ b/drivers/XunEmmc/NativeEmmc.cpp
 @@ -19,6 +19,7 @@
@@ -97,16 +108,21 @@ index ac4580a..f7aa27e 100644
    char expectedUuid[37] = {};
    char deviceName[40] = {};
    bool online = false;
-@@ -232,6 +250,7 @@ bool NativeEmmcBlock::initWithWindow(ControllerState *state, const RootWindowDes
+@@ -232,6 +250,9 @@ bool NativeEmmcBlock::initWithWindow(ControllerState *state, const RootWindowDes
    if (!state || !win.present || !win.sectorCount || !uuid) return false;
    ctrl = state;
    window = win;
-+  verified = &win == &state->layout.os ? &state->osPolicy.view : &state->systemPolicy.view;
++  if (&win == &state->layout.os) verified = &state->osPolicy.view;
++  else if (&win == &state->layout.systemOs) verified = &state->systemPolicy.view;
++  else return false;
    readOnly = ro;
    strlcpy(expectedUuid, uuid, sizeof(expectedUuid));
    snprintf(deviceName, sizeof(deviceName), "Xun eMMC %s", win.name);
-@@ -250,9 +269,10 @@ bool NativeEmmcBlock::start(IOService *provider) {
-   if (!IOBlockStorageDevice::start(provider)) return false;
+@@ -247,17 +268,16 @@ IOService *NativeEmmcBlock::probe(IOService *provider, SInt32 *score) {
+ }
+ 
+ bool NativeEmmcBlock::start(IOService *provider) {
+-  if (!IOBlockStorageDevice::start(provider)) return false;
    if (!ctrl || !window.sectorCount) return false;
  
 -  // Smoke-read sector 0 of this window before publishing IOMedia.
@@ -116,7 +132,13 @@ index ac4580a..f7aa27e 100644
 +  bool ok = ctrl->sdhci.readSectors(window.startLba, VR_BLOCK_BYTES / kEmmcSectorBytes, ctrl->bounceBuf) &&
 +            vr_verify_block(verified, 0, ctrl->bounceBuf, VR_BLOCK_BYTES, &vr_xnu_crypto) == VR_OK;
    IOLockUnlock(ctrl->gate);
-   if (!ok) return false;
+-  if (!ok) return false;
++  if (!ok || !IOBlockStorageDevice::start(provider)) return false;
+ 
+   online = true;
+-  registerService();
+   return true;
+ }
  
 @@ -306,12 +326,18 @@ IOReturn NativeEmmcBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 bl
  
@@ -142,7 +164,7 @@ index ac4580a..f7aa27e 100644
        result = kIOReturnSuccess;
      } else {
        native_emmc_last_err_int = ctrl->sdhci.lastErrInt;
-@@ -463,6 +489,13 @@ bool NativeUfs::start(IOService *provider) {
+@@ -463,10 +489,16 @@ bool NativeUfs::start(IOService *provider) {
      return false;
    }
  
@@ -156,7 +178,66 @@ index ac4580a..f7aa27e 100644
    native_emmc_userdata_first_lba = state->layout.userdataFirstLba;
    native_emmc_userdata_last_lba = state->layout.userdataLastLba;
    state->dataWindow = state->layout.data;
-@@ -520,6 +553,8 @@ void NativeUfs::stop(IOService *provider) {
+-  gCtrlState = state;
+   IOLog("NativeEmmc: userdata=%llu..%llu OS=%llu+%llu SystemOS=%llu+%llu\n",
+         static_cast<unsigned long long>(state->layout.userdataFirstLba),
+         static_cast<unsigned long long>(state->layout.userdataLastLba),
+@@ -476,27 +508,30 @@ bool NativeUfs::start(IOService *provider) {
+         static_cast<unsigned long long>(state->layout.systemOs.sectorCount));
+ 
+   native_emmc_stage = 4;
+-  // Ordered publication: SystemOS first, OS last so IOKitBSDInit mounts OS
+-  // only once SystemOS cryptex media is also ready in the registry.
+-  systemOsDev = new NativeEmmcBlock;
+-  if (!systemOsDev ||
+-      !systemOsDev->initWithWindow(state, state->layout.systemOs, XNU_OWNER_CACHE_VOLUME_UUID, true) ||
+-      !systemOsDev->attach(this) ||
+-      !systemOsDev->start(this)) {
+-    IOLog("NativeEmmc: SystemOS block publish failed\n");
++  // Start both volumes privately. A bad OS first block must not leave SystemOS published.
++  auto prepare = [this](NativeEmmcBlock *&dev, const RootWindowDesc &win, const char *uuid) {
++    dev = new NativeEmmcBlock;
++    if (!dev) return false;
++    if (dev->initWithWindow(state, win, uuid, true) && dev->attach(this)) {
++      if (dev->start(this)) return true;
++      dev->detach(this);
++    }
++    OSSafeReleaseNULL(dev);
+     return false;
+-  }
+-  native_ufs_blocks_published = 1;
++  };
++  if (!prepare(systemOsDev, state->layout.systemOs, XNU_OWNER_CACHE_VOLUME_UUID)) return false;
+ 
+   native_emmc_stage = 5;
+-  osDev = new NativeEmmcBlock;
+-  if (!osDev ||
+-      !osDev->initWithWindow(state, state->layout.os, XNU_OWNER_ROOT_VOLUME_UUID, true) ||
+-      !osDev->attach(this) ||
+-      !osDev->start(this)) {
+-    IOLog("NativeEmmc: OS block publish failed\n");
++  if (!prepare(osDev, state->layout.os, XNU_OWNER_ROOT_VOLUME_UUID)) {
++    systemOsDev->stop(this);
++    systemOsDev->detach(this);
++    OSSafeReleaseNULL(systemOsDev);
+     return false;
+   }
++  gCtrlState = state;
++  systemOsDev->registerService();
++  native_ufs_blocks_published = 1;
++  osDev->registerService();
+   native_ufs_blocks_published = 2;
+ 
+   setProperty("EmmcSectors", static_cast<unsigned long long>(state->sdhci.sectorCount), 64);
+@@ -512,6 +547,7 @@ bool NativeUfs::start(IOService *provider) {
+ }
+ 
+ void NativeUfs::stop(IOService *provider) {
++  if (gCtrlState == state) gCtrlState = nullptr;
+   if (osDev) { osDev->stop(this); osDev->detach(this); OSSafeReleaseNULL(osDev); }
+   if (systemOsDev) { systemOsDev->stop(this); systemOsDev->detach(this); OSSafeReleaseNULL(systemOsDev); }
+   IOService::stop(provider);
+@@ -520,6 +556,8 @@ void NativeUfs::stop(IOService *provider) {
  void NativeUfs::free() {
    if (gCtrlState == state) gCtrlState = nullptr;
    if (state) {
@@ -370,6 +451,23 @@ index e7debb5..04fd3b4 100644
          out->points[out->count].x=(uint16_t)(((uint16_t)p[1]<<4)|(p[3]>>4));
          out->points[out->count].y=(uint16_t)(((uint16_t)p[2]<<4)|(p[3]&0x0fu));
          out->count++;
+diff --git a/package/TouchProbe.cpp b/package/TouchProbe.cpp
+index b7a880b..163e9ca 100644
+--- a/package/TouchProbe.cpp
++++ b/package/TouchProbe.cpp
+@@ -790,9 +790,10 @@ void eventLoop(Session &s) {
+         if (low) s.lowSeen++;
+         ++pollIter;
+ 
+-        // Always read when IRQ asserts or contacts are down; fall back to 16ms polling if IRQ line is idle/unwired.
++        // NVT and FTS have different IRQ flags. Keep the 16 ms NVT fallback even after a stray edge.
+         const bool irqObserved = (s.edges > 0 || s.lowSeen > 0);
+-        const bool shouldRead = edge || low || lastCount > 0 || (!irqObserved && (pollIter % 2 == 0));
++        const bool shouldRead = edge || low || lastCount > 0 ||
++                                ((s.kind == ChipKind::Nvt36532 || !irqObserved) && pollIter % 2 == 0);
+         if (!shouldRead) {
+             IOSleep(8);
+             continue;
 diff --git a/scripts/build-gop-legacy-display.py b/scripts/build-gop-legacy-display.py
 index ff8c0e2..cdf56eb 100644
 --- a/scripts/build-gop-legacy-display.py
