@@ -1,0 +1,528 @@
+diff --git a/board.toml b/board.toml
+index 59e83a7..8dac243 100644
+--- a/board.toml
++++ b/board.toml
+@@ -154,7 +154,8 @@ kernel_compression = "none"
+ # trust cache and Data seed. DarwinBoot is part of the firmware volume.
+ [payload]
+ volume = "XUNESP"
+-size_mib = 76
++# Size of "Initrd Reserved" in xunPkg/Library/MemoryMapLib/MemoryMapLib.c.
++size_mib = 56
+ timeout = 2
+ loader = "firmware"
+ title = "iPadOS 17.7.11 (xun)"
+diff --git a/package/NvtProtocol.c b/package/NvtProtocol.c
+index e7debb5..04fd3b4 100644
+--- a/package/NvtProtocol.c
++++ b/package/NvtProtocol.c
+@@ -369,7 +369,6 @@ int nvt_read_points(struct nvt_chip *c, struct nvt_point_frame *out) {
+     if (!c || !out || !c->map) return NVT_ERR_PARAM;
+     memset(out,0,sizeof *out);
+     int r=nvt_read(c,c->map->event_buf,b,sizeof b);if (r) return r;
+-    if (b[0]==0xff) return NVT_ERR_FW;
+     uint8_t sum=0;
+     for (unsigned i=0;i<64;++i) sum=(uint8_t)(sum+b[i]);
+     if ((uint8_t)(~sum+1u)!=b[64]) return NVT_ERR_FW;
+@@ -379,9 +378,8 @@ int nvt_read_points(struct nvt_chip *c, struct nvt_point_frame *out) {
+         uint8_t state=p[0]&0x07u;
+         if (state!=1u && state!=2u) continue;
+         uint8_t id=(uint8_t)(p[0]>>3);
+-        if (id>0u) id--;
+-        if (id>=NVT_POINT_MAX) id=(uint8_t)i;
+-        out->points[out->count].id=id;
++        if (!id || id>NVT_POINT_MAX) continue;
++        out->points[out->count].id=(uint8_t)(id-1);
+         out->points[out->count].x=(uint16_t)(((uint16_t)p[1]<<4)|(p[3]>>4));
+         out->points[out->count].y=(uint16_t)(((uint16_t)p[2]<<4)|(p[3]&0x0fu));
+         out->count++;
+diff --git a/scripts/build-macos-local.sh b/scripts/build-macos-local.sh
+index 8b2d0c0..824d9aa 100644
+--- a/scripts/build-macos-local.sh
++++ b/scripts/build-macos-local.sh
+@@ -10,7 +10,11 @@ ROOT_DIR="$(cd "${DEVICE_DIR}/.." && pwd)"
+ UNIXNU_DIR="${ROOT_DIR}/UniXNU"
+ MU_DIR="${ROOT_DIR}/Mu-Silicium"
+ 
+-echo "=== Redmi Pad SE (xun) macOS Local Build Pipeline ==="
++echo "=== Redmi Pad SE (xun) | host macOS | target iPadOS 17.7.11 ==="
++if [ "$#" -ne 0 ]; then
++    echo "This script takes no arguments. The xun board targets iPadOS 17.7.11 only." >&2
++    exit 2
++fi
+ echo "Device Directory: ${DEVICE_DIR}"
+ echo "UniXNU Directory: ${UNIXNU_DIR}"
+ echo "Mu-Silicium Directory: ${MU_DIR}"
+@@ -39,15 +43,15 @@ done
+ # 2. Build Apple Device Trees (.adt)
+ echo "--> Generating Apple Device Trees..."
+ mkdir -p "${DEVICE_DIR}/out/xun"
++adt_args=(--dram-size 0x200000000 --owned-memory-size 0x1B8000000 --ipad-identity
++          --root-match-volume-uuid 04769D26-2CA0-4825-B443-E2E5F88300F2)
+ python3 "${DEVICE_DIR}/scripts/make-xun-adt.py" \
+-    --dram-size 0x180000000 \
+-    --ipad-identity \
++    "${adt_args[@]}" \
+     --output "${DEVICE_DIR}/out/xun/xun-single.adt" \
+     --cpu-regs 0
+ 
+ python3 "${DEVICE_DIR}/scripts/make-xun-adt.py" \
+-    --dram-size 0x180000000 \
+-    --ipad-identity \
++    "${adt_args[@]}" \
+     --output "${DEVICE_DIR}/out/xun/xun-smp.adt" \
+     --cpu-regs 0,1,2,3,0x100,0x101,0x102,0x103
+ 
+@@ -76,12 +80,15 @@ fi
+ 
+ # 6. Build 4K XNU Kernel and Package Payload
+ if [ -d "${UNIXNU_DIR}" ]; then
++    python3 "${DEVICE_DIR}/scripts/gen-xun-touch-firmware.py" --require-blobs
+     echo "--> Configuring and building 4K XNU kernel..."
+     pushd "${UNIXNU_DIR}" >/dev/null
+     python3 unixnu defconfig xun_defconfig -D "${DEVICE_DIR}"
++    # Pass 1 supplies the kernel symbols needed to link the display and touch drivers in pass 2.
++    python3 unixnu build kernel -D "${DEVICE_DIR}"
+     python3 unixnu build kernel -D "${DEVICE_DIR}"
+-    python3 unixnu build payload -D "${DEVICE_DIR}" || true
++    python3 unixnu build payload -D "${DEVICE_DIR}"
+     popd >/dev/null
+ fi
+ 
+-echo "=== Build complete! Boot artifacts located in out/xun/ ==="
++echo "=== Local steps finished. Packaging boot.img is a separate step. ==="
+diff --git a/scripts/check-xun.py b/scripts/check-xun.py
+index 269ee31..fec7f22 100644
+--- a/scripts/check-xun.py
++++ b/scripts/check-xun.py
+@@ -71,7 +71,7 @@ def main():
+     errors, notes = [], []
+ 
+     for path, lines in REQUIRED.items():
+-        text = (uefi / path).read_text()
++        text = (uefi / path).read_text(encoding='utf-8')
+         live = '\n'.join(line.split('#', 1)[0] for line in text.splitlines())
+         for wanted in lines:
+             if wanted not in live:
+@@ -80,7 +80,7 @@ def main():
+             (uefi / 'UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c').is_file()):
+         errors.append('the ramdisk block device driver (UniXNURamDiskDxe) is missing')
+ 
+-    source = (uefi / PLATFORM / 'Library/MemoryMapLib/MemoryMapLib.c').read_text()
++    source = (uefi / PLATFORM / 'Library/MemoryMapLib/MemoryMapLib.c').read_text(encoding='utf-8')
+     rows = [(m[1], int(m[2], 16), int(m[3], 16), m[4]) for m in re.finditer(
+         r'\{"([^"]+)"\s*,\s*(0x[0-9a-fA-F]+),\s*(0x[0-9a-fA-F]+),([^}]+)\}', source)]
+     if not rows:
+@@ -95,14 +95,14 @@ def main():
+                 errors.append(f'descriptors {name} and {other} overlap')
+     descriptor = {name: (base, size) for name, base, size, _ in rows}
+ 
+-    config = (uefi / 'Resources/Configs/xun.toml').read_text()
++    config = (uefi / 'Resources/Configs/xun.toml').read_text(encoding='utf-8')
+     fd_base, fd_size = toml_int(config, 'uefi_fd', 'base'), toml_int(config, 'uefi_fd', 'size')
+     if descriptor.get('UEFI FD') != (fd_base, fd_size):
+         errors.append(f'xun.toml [uefi_fd] {fd_base}/{fd_size} differs from the "UEFI FD" descriptor {descriptor.get("UEFI FD")}')
+     for key in ('header_version', 'base', 'kernel_offset', 'tags_offset', 'pagesize'):
+         if toml_int(config, 'boot_image', key) is None:
+             errors.append(f'xun.toml [boot_image] has no {key}')
+-    dsc = (uefi / PLATFORM / 'xun.dsc').read_text()
++    dsc = (uefi / PLATFORM / 'xun.dsc').read_text(encoding='utf-8')
+     stack = re.search(r'PcdCPUCoresStackBase\|(0x[0-9a-fA-F]+)', dsc)
+     if not stack or descriptor.get('UEFI Stack', (None,))[0] != int(stack[1], 16):
+         errors.append('PcdCPUCoresStackBase differs from the "UEFI Stack" descriptor')
+@@ -111,7 +111,7 @@ def main():
+ 
+     vendor_inputs = 0
+     for include in (uefi / PLATFORM / 'Include').glob('*.inc'):
+-        vendor_inputs += len(re.findall(r'Binaries/xun/[^\s}]+', include.read_text()))
++        vendor_inputs += len(re.findall(r'Binaries/xun/[^\s}]+', include.read_text(encoding='utf-8')))
+     if vendor_inputs:
+         errors.append(f'the include files name {vendor_inputs} Binaries/xun inputs, but no vendor DXE modules exist')
+     if (uefi / 'Binaries/xun').exists():
+diff --git a/scripts/inspect-adt.py b/scripts/inspect-adt.py
+index 0c41125..b89949a 100644
+--- a/scripts/inspect-adt.py
++++ b/scripts/inspect-adt.py
+@@ -112,12 +112,18 @@ def validate_xun_adt(root, is_smp=False):
+         errors.append("Missing /chosen node")
+     else:
+         dram_base = get_prop(chosen, 'dram-base')
+-        if not dram_base or struct.unpack('<Q', dram_base)[0] not in (0x80000000, 0x40000000):
++        base = int.from_bytes(dram_base, 'little') if dram_base and len(dram_base) == 8 else 0
++        if base not in (0x80000000, 0x40000000):
+             errors.append(f"Invalid /chosen/dram-base: {dram_base.hex() if dram_base else 'missing'}")
+         darwin_mem = get_prop(chosen, 'darwinboot-memory-size')
+         darwin_mem_val = struct.unpack('<Q', darwin_mem)[0] if darwin_mem and len(darwin_mem) == 8 else 0
+         if not darwin_mem or not (0x10000000 <= darwin_mem_val <= 0x200000000) or (darwin_mem_val % 0x200000):
+             errors.append(f"Invalid /chosen/darwinboot-memory-size: {darwin_mem.hex() if darwin_mem else 'missing'}")
++        dram_size = get_prop(chosen, 'dram-size')
++        if not dram_size or len(dram_size) != 8:
++            errors.append("Missing or invalid /chosen/dram-size")
++        elif 0x80000000 + darwin_mem_val > 0x40000000 + int.from_bytes(dram_size, 'little'):
++            errors.append("DarwinBoot memory window exceeds the specified physical DRAM")
+ 
+     # CPUs
+     cpus = find_child(root, 'cpus')
+diff --git a/scripts/make-xun-adt.py b/scripts/make-xun-adt.py
+index 47bd642..fa45c0d 100644
+--- a/scripts/make-xun-adt.py
++++ b/scripts/make-xun-adt.py
+@@ -107,6 +107,11 @@ def main():
+     parser.add_argument('--gpu-addon', action='store_true',
+                         help='Zeroed GpuAddon sidecar handoff placeholder')
+     args = parser.parse_args()
++    if args.dram_base not in (0x40000000, DEFAULT_DRAM_BASE):
++        parser.error('--dram-base must be the physical base or the DarwinBoot window base')
++    # RAM Pool 2 starts 1 GiB above physical DRAM even when the ADT records the physical base.
++    if DEFAULT_DRAM_BASE + args.owned_memory_size > 0x40000000 + args.dram_size:
++        parser.error('DarwinBoot memory window exceeds the specified physical DRAM')
+     if (args.unique_chip_id is None) != (args.chip_id is None):
+         parser.error('--unique-chip-id and --chip-id must be supplied together')
+     if args.unique_chip_id is not None and not (0 < args.unique_chip_id < 1 << 64 and 0 < args.chip_id < 1 << 32):
+diff --git a/scripts/make-xun-bootimg.py b/scripts/make-xun-bootimg.py
+index a664837..c07fdeb 100644
+--- a/scripts/make-xun-bootimg.py
++++ b/scripts/make-xun-bootimg.py
+@@ -15,7 +15,7 @@ flashing vendor_boot, this packager embeds payload.img directly inside the kerne
+ section after SILICIUM_UEFI.fd (and appends xun.dtb after payload.img). At boot,
+ BootShim:
+   - Copies SILICIUM_UEFI.fd (3 MiB) to 0x5FC00000
+-  - Copies payload.img to 0x70000000
++  - Copies payload.img to 0x78400000 (56 MiB reserved by MemoryMapLib)
+   - Updates /chosen linux,initrd-start and linux,initrd-end in-place in ABL's FDT (x0)
+   - Restores x0 and branches to SILICIUM_UEFI.fd at 0x5FC00000
+ """
+@@ -29,6 +29,7 @@ FD_BASE = 0x5FC00000
+ FD_SIZE = 0x300000
+ SHIM_SIZE = 0x1000
+ INITRD_ADDR = 0x78400000
++INITRD_END = 0x7BC00000  # Start of RAM Pool 1 in xunPkg/Library/MemoryMapLib/MemoryMapLib.c
+ 
+ 
+ def mov64(rd: int, val: int) -> list[int]:
+@@ -269,6 +270,8 @@ def main() -> None:
+         raise SystemExit(f"Invalid DTB: {args.dtb}")
+ 
+     ramdisk = args.ramdisk.read_bytes() if args.ramdisk else b""
++    if INITRD_ADDR + len(ramdisk) > INITRD_END:
++        parser.error(f"payload ({len(ramdisk)} bytes) exceeds the xun initrd reservation ({INITRD_END - INITRD_ADDR} bytes)")
+     image_size = max(0x01000000, (SHIM_SIZE + FD_SIZE + len(ramdisk) + len(dtb) + 0xFFFFF) & ~0xFFFFF)
+     shim = build_shim(len(ramdisk), image_size=image_size)
+     kernel = shim + fd + ramdisk + dtb
+@@ -280,6 +283,8 @@ def main() -> None:
+ 
+     k_padded = kernel + b"\x00" * (-len(kernel) % 4096)
+     image = bytes(hdr) + k_padded
++    if len(image) > 64 * 1024 * 1024:
++        parser.error(f"boot image ({len(image)} bytes) exceeds the 64 MiB xun build limit")
+ 
+     args.output.parent.mkdir(parents=True, exist_ok=True)
+     args.output.write_bytes(image)
+diff --git a/scripts/make-xun-userdata.py b/scripts/make-xun-userdata.py
+index 6d7960a..28b0ad6 100644
+--- a/scripts/make-xun-userdata.py
++++ b/scripts/make-xun-userdata.py
+@@ -12,6 +12,7 @@ Layout:
+   0x100000..........:  Window "OS" (044-76040-038.dmg)
+   ..................:  Window "SystemOS" (044-76034-038.dmg)
+ """
++from contextlib import contextmanager
+ from pathlib import Path
+ import argparse
+ import bz2
+@@ -25,6 +26,7 @@ import struct
+ import subprocess
+ import sys
+ import tempfile
++import time
+ import zipfile
+ import zlib
+ 
+@@ -55,6 +57,31 @@ def align_1mib(val):
+     return (val + 0xFFFFF) & ~0xFFFFF
+ 
+ 
++def verify_digest(stream, name, expected):
++    digest = hashlib.sha256()
++    for chunk in iter(lambda: stream.read(8 << 20), b''):
++        digest.update(chunk)
++    if digest.hexdigest() != expected:
++        raise SystemExit(f'{name}: SHA-256 mismatch, expected the pinned iPadOS 17.7.11 image')
++
++
++@contextmanager
++def staged_image(destination):
++    with tempfile.TemporaryDirectory(dir=destination.parent) as staging:
++        image = Path(staging) / 'userdata.tmp'
++        with image.open('w+b') as output:
++            yield output
++        # On Windows a recently closed file can still be temporarily locked.
++        for attempt in range(4):
++            try:
++                image.replace(destination)
++                break
++            except PermissionError as exc:
++                if getattr(exc, 'winerror', None) not in (5, 32) or attempt == 3:
++                    raise
++                time.sleep(0.1)
++
++
+ def inspect_dmg(zf, member_name):
+     info = zf.getinfo(member_name)
+     if info.file_size < 512:
+@@ -163,6 +190,9 @@ def main():
+     with zipfile.ZipFile(args.ipsw, 'r') as z:
+         os_info = z.getinfo(OS_DMG_NAME)
+         sys_info = z.getinfo(SYSTEMOS_DMG_NAME)
++        for info, expected in ((os_info, PINNED_OS_SHA), (sys_info, PINNED_SYSTEMOS_SHA)):
++            with z.open(info) as src:
++                verify_digest(src, info.filename, expected)
+ 
+         os_is_udif, os_size, os_data_off, os_plist = inspect_dmg(z, OS_DMG_NAME)
+         sys_is_udif, sys_size, sys_data_off, sys_plist = inspect_dmg(z, SYSTEMOS_DMG_NAME)
+@@ -200,7 +230,7 @@ def main():
+ 
+         print(f"\nWriting userdata image to {args.output}...")
+         args.output.parent.mkdir(parents=True, exist_ok=True)
+-        with args.output.open('wb') as out_f:
++        with staged_image(args.output) as out_f:
+             # 1. Manifest
+             out_f.write(manifest)
+             # 2. Pad to 1 MiB
+@@ -214,6 +244,11 @@ def main():
+                 with z.open(OS_DMG_NAME) as src_f:
+                     while chunk := src_f.read(8 << 20):
+                         out_f.write(chunk)
++            if out_f.tell() != os_offset + os_size:
++                raise SystemExit('OS image size mismatch')
++            if os_is_udif:
++                out_f.seek(os_offset)
++                verify_digest(out_f, 'expanded OS', PINNED_OS_EXPANDED_SHA)
+             # Pad between OS and SystemOS
+             pad_between = sys_offset - (os_offset + os_size)
+             if pad_between > 0:
+@@ -228,6 +263,9 @@ def main():
+                     while chunk := src_f.read(8 << 20):
+                         out_f.write(chunk)
+ 
++            if out_f.tell() != sys_offset + sys_size:
++                raise SystemExit('SystemOS image size mismatch')
++            out_f.write(bytes(total_size - out_f.tell()))
+         print(f"[PASS] Successfully created userdata image: {args.output} ({args.output.stat().st_size} bytes)")
+ 
+ 
+diff --git a/tests/test_ipados_input.py b/tests/test_ipados_input.py
+new file mode 100644
+index 0000000..936cd4e
+--- /dev/null
++++ b/tests/test_ipados_input.py
+@@ -0,0 +1,59 @@
++"""Exercise the local userdata writer with small synthetic files only."""
++import hashlib
++import importlib.util
++import struct
++import sys
++import tempfile
++import unittest
++import zipfile
++from pathlib import Path
++from unittest.mock import patch
++
++path = Path(__file__).resolve().parents[1] / 'scripts/make-xun-userdata.py'
++spec = importlib.util.spec_from_file_location('userdata', path)
++userdata = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(userdata)
++
++
++class TestUserdata(unittest.TestCase):
++    def setUp(self):
++        temp = tempfile.TemporaryDirectory()
++        self.addCleanup(temp.cleanup)
++        self.dst = Path(temp.name) / 'test.img'
++        self.dst.write_bytes(b'previous')
++        archive = self.dst.with_suffix('.zip')
++        with zipfile.ZipFile(archive, 'w') as z:
++            z.writestr(userdata.OS_DMG_NAME, b'A' * 512)
++            z.writestr(userdata.SYSTEMOS_DMG_NAME, b'B' * 512)
++        argv = patch.object(sys, 'argv', ['userdata', '--ipsw', str(archive), '--output', str(self.dst)])
++        argv.start()
++        self.addCleanup(argv.stop)
++
++    def test_wrong_images(self):
++        with self.assertRaisesRegex(SystemExit, '044-76040-038.dmg: SHA-256'):
++            userdata.main()
++        with patch.object(userdata, 'PINNED_OS_SHA', hashlib.sha256(b'A' * 512).hexdigest()):
++            with self.assertRaisesRegex(SystemExit, '044-76034-038.dmg: SHA-256'):
++                userdata.main()
++        self.assertEqual(self.dst.read_bytes(), b'previous')
++
++    def test_failed_expansion(self):
++        with self.assertRaisesRegex(SystemExit, 'expanded OS: SHA-256'):
++            with userdata.staged_image(self.dst) as f:
++                f.write(b'damaged')
++                f.seek(0)
++                userdata.verify_digest(f, 'expanded OS', userdata.PINNED_OS_EXPANDED_SHA)
++        self.assertEqual(self.dst.read_bytes(), b'previous')
++
++    def test_layout(self):
++        with patch.multiple(userdata, PINNED_OS_SHA=hashlib.sha256(b'A' * 512).hexdigest(),
++                            PINNED_SYSTEMOS_SHA=hashlib.sha256(b'B' * 512).hexdigest()):
++            userdata.main()
++        data = self.dst.read_bytes()
++        self.assertEqual(struct.unpack_from('<Q', data, 16)[0], len(data))
++        self.assertEqual(data[1048576:1049088], b'A' * 512)
++        self.assertEqual(data[2097152:2097664], b'B' * 512)
++
++
++if __name__ == '__main__':
++    unittest.main()
+diff --git a/tests/test_nvt_points.c b/tests/test_nvt_points.c
+new file mode 100644
+index 0000000..6cbf907
+--- /dev/null
++++ b/tests/test_nvt_points.c
+@@ -0,0 +1,54 @@
++// Host-only. Compile together with package/NvtProtocol.c using a C11 compiler.
++#include "../package/NvtProtocol.h"
++#include <stdio.h>
++#include <string.h>
++
++static uint8_t packet[NVT_POINT_DATA_LEN];
++
++static int transfer(void *ctx, const uint8_t *tx, uint8_t *rx, size_t n) {
++    (void)ctx;
++    if (!rx) return n == 3 && tx[0] == 0xff ? 0 : -1;
++    if (n != sizeof packet + 2) return -1;
++    memcpy(rx + 2, packet, sizeof packet);
++    return 0;
++}
++
++static void checksum(void) {
++    uint8_t sum = 0;
++    for (size_t i = 0; i < sizeof packet - 1; i++) sum += packet[i];
++    packet[sizeof packet - 1] = (uint8_t)(0u - sum);
++}
++
++int main(void) {
++    static uint8_t tx[NVT_TRANSFER_LEN + 8], rx[NVT_READ_MAX + 2];
++    const struct nvt_map map = {.event_buf = 0x125800};
++    const struct nvt_bus bus = {.xfer = transfer};
++    struct nvt_chip chip = {.bus = &bus, .scratch = tx, .rxbuf = rx, .map = &map};
++    struct nvt_point_frame out;
++    int failures = 0;
++#define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "FAIL %s\n", #expr); ++failures; } } while (0)
++
++    packet[0] = 0xff;  // First finger lifted, second still moving.
++    packet[6] = (2 << 3) | 2;
++    packet[7] = 0x4a;
++    packet[8] = 0x77;
++    packet[9] = 0xff;
++    checksum();
++    CHECK(nvt_read_points(&chip, &out) == 0 && out.count == 1);
++    CHECK(out.points[0].id == 1 && out.points[0].x == 1199 && out.points[0].y == 1919);
++    packet[0] = 1;  // ID zero is invalid.
++    packet[12] = (11 << 3) | 1;
++    checksum();
++    CHECK(nvt_read_points(&chip, &out) == 0 && out.count == 1 && out.points[0].id == 1);
++    for (unsigned i = 0; i < NVT_POINT_MAX; ++i) packet[i*6] = (uint8_t)(((i+1) << 3) | 1);
++    checksum();
++    CHECK(nvt_read_points(&chip, &out) == 0 && out.count == 10 && out.points[9].id == 9);
++    memset(packet, 0xff, sizeof packet);
++    CHECK(nvt_read_points(&chip, &out) == NVT_ERR_FW && out.count == 0);
++    checksum();  // Empty slots with a valid checksum release all contacts.
++    CHECK(nvt_read_points(&chip, &out) == 0 && out.count == 0);
++    packet[0] = 9;
++    CHECK(nvt_read_points(&chip, &out) == NVT_ERR_FW && out.count == 0);
++    printf("NVT point checks: %d failures\n", failures);
++    return failures != 0;
++}
+diff --git a/tests/test_xun_limits.py b/tests/test_xun_limits.py
+new file mode 100644
+index 0000000..bfe8d74
+--- /dev/null
++++ b/tests/test_xun_limits.py
+@@ -0,0 +1,84 @@
++"""Host-only checks. All payloads and firmware volumes are synthetic."""
++from pathlib import Path
++import struct
++import subprocess
++import sys
++import tempfile
++import tomllib
++import unittest
++
++ROOT = Path(__file__).resolve().parents[1]
++MIB = 1 << 20
++
++
++def script(name, *args):
++    return subprocess.run([sys.executable, ROOT / 'scripts' / name, *args],
++                          capture_output=True, text=True)
++
++
++class XunLimits(unittest.TestCase):
++    def setUp(self):
++        temp = tempfile.TemporaryDirectory()
++        self.addCleanup(temp.cleanup)
++        self.tmp = Path(temp.name)
++        self.adt = self.tmp / 'test.adt'
++
++    def generate(self, dram, owned):
++        return script('make-xun-adt.py', '--output', self.adt,
++                      '--dram-size', hex(dram), '--owned-memory-size', hex(owned))
++
++    def test_bad_memory(self):
++        for dram, owned in [(0, 2 << 30), (4 << 30, 0x1b8000000), (4 << 30, (3 << 30) + 2 * MIB)]:
++            with self.subTest(dram=dram, owned=owned):
++                self.assertNotEqual(self.generate(dram, owned).returncode, 0)
++                self.assertFalse(self.adt.exists())
++        result = script('make-xun-adt.py', '--output', self.adt, '--dram-base', '0x40000000',
++                        '--dram-size', '0x100000000', '--owned-memory-size', '0x100000000')
++        self.assertNotEqual(result.returncode, 0)
++
++    def test_inspect_existing_tree(self):
++        self.assertEqual(self.generate(4 << 30, 3 << 30).returncode, 0)
++        self.assertEqual(script('inspect-adt.py', self.adt).returncode, 0)
++        data = bytearray(self.adt.read_bytes())
++        struct.pack_into('<Q', data, data.index(b'dram-base\0') + 36, 0x40000000)
++        struct.pack_into('<Q', data, data.index(b'dram-size\0') + 36, 3 << 30)
++        self.adt.write_bytes(data)
++        self.assertNotEqual(script('inspect-adt.py', self.adt).returncode, 0)
++
++    def test_board_payload_fits(self):
++        spec = tomllib.loads((ROOT / 'board.toml').read_text(encoding='utf8'))['payload']
++        self.assertLessEqual(spec['size_mib'], 56)
++        self.assertEqual(self.generate(int(spec['dram_size'], 0),
++                                       int(spec['adt']['owned_memory_size'], 0)).returncode, 0)
++
++    def test_boot_limits(self):
++        fd, ram, boot = (self.tmp / name for name in ('dummy.fd', 'dummy.ram', 'dummy.img'))
++        fd.write_bytes(bytes(3 * MIB))
++        dtb = ROOT / 'uefi/Resources/DTBs/xun.dtb'
++        for size in (76 * MIB, 56 * MIB + 1, 56 * MIB):
++            with self.subTest(size=size):
++                with ram.open('wb') as f:
++                    f.truncate(size)
++                result = script('make-xun-bootimg.py', '--fd', fd, '--dtb', dtb,
++                                '--ramdisk', ram, '-o', boot)
++                if size > 56 * MIB:
++                    self.assertNotEqual(result.returncode, 0, result.stdout)
++                    self.assertIn('initrd reservation', result.stderr)
++                    self.assertFalse(boot.exists())
++                else:
++                    self.assertEqual(result.returncode, 0, result.stderr)
++                    self.assertLessEqual(boot.stat().st_size, 64 * MIB)
++
++        large = self.tmp / 'large.dtb'
++        with large.open('wb') as f:
++            f.write(struct.pack('>II', 0xd00dfeed, 5 * MIB))
++            f.truncate(5 * MIB)
++        result = script('make-xun-bootimg.py', '--fd', fd, '--dtb', large,
++                        '--ramdisk', ram, '-o', self.tmp / 'oversize.img')
++        self.assertNotEqual(result.returncode, 0)
++        self.assertIn('64 MiB', result.stderr)
++        self.assertFalse((self.tmp / 'oversize.img').exists())
++
++
++if __name__ == '__main__':
++    unittest.main()
